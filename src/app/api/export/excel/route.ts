@@ -1,7 +1,7 @@
 import ExcelJS from "exceljs";
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
-import { getDb } from "@/lib/db";
+import { dbAll } from "@/lib/db";
 import { expireOverdueAssignments } from "@/lib/expire";
 import { canExport } from "@/lib/permissions";
 
@@ -11,20 +11,8 @@ export async function GET() {
     return NextResponse.json({ error: "Non autorizzato" }, { status: 401 });
   }
 
-  expireOverdueAssignments();
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT u.name AS docente, s.date, s.start_time, s.end_time, s.ora,
-              s.classe_name, s.sede_name, s.importo_eur,
-              a.status, a.is_ufficio, a.is_recupero
-       FROM assignments a
-       JOIN slots s ON s.id = a.slot_id
-       JOIN users u ON u.id = a.docente_id
-       WHERE a.status = 'confirmed'
-       ORDER BY u.name, s.date, s.start_time`
-    )
-    .all() as Array<{
+  await expireOverdueAssignments();
+  const rows = await dbAll<{
     docente: string;
     date: string;
     start_time: string;
@@ -36,7 +24,16 @@ export async function GET() {
     status: string;
     is_ufficio: number;
     is_recupero: number;
-  }>;
+  }>(
+    `SELECT u.name AS docente, s.date, s.start_time, s.end_time, s.ora,
+            s.classe_name, s.sede_name, s.importo_eur,
+            a.status, a.is_ufficio, a.is_recupero
+     FROM assignments a
+     JOIN slots s ON s.id = a.slot_id
+     JOIN users u ON u.id = a.docente_id
+     WHERE a.status = 'confirmed'
+     ORDER BY u.name, s.date, s.start_time`
+  );
 
   const wb = new ExcelJS.Workbook();
   wb.creator = "Sostituzioni docenti CPIA";

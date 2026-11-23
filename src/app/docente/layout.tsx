@@ -10,12 +10,12 @@ export default async function DocenteLayout({
 }: {
   children: React.ReactNode;
 }) {
-  getDb();
+  await getDb();
   const session = await auth();
   if (!session?.user) redirect("/login");
   if (isStaff(session.user.role)) redirect("/admin");
 
-  const badge = countDocenteBadge(session.user.id);
+  const badge = await countDocenteBadge(session.user.id);
 
   return (
     <>

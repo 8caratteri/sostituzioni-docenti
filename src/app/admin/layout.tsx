@@ -10,7 +10,7 @@ export default async function AdminLayout({
 }: {
   children: React.ReactNode;
 }) {
-  getDb();
+  await getDb();
   const session = await auth();
   if (!session?.user) redirect("/login");
   if (!isStaff(session.user.role)) redirect("/docente");
@@ -22,7 +22,7 @@ export default async function AdminLayout({
     role: session.user.role,
   };
 
-  const badgeCount = navBadgeFor(user.role, user.id);
+  const badgeCount = await navBadgeFor(user.role, user.id);
 
   return (
     <>

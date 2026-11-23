@@ -1,11 +1,7 @@
 import { listCandidatiForSlot } from "./candidati";
-import { getDb } from "./db";
+import { dbAll, dbGet, dbRun } from "./db";
 import { expireOverdueAssignments } from "./expire";
-import {
-  hoursBefore,
-  minutesBefore,
-  slotStartDate,
-} from "./format";
+import { hoursBefore, minutesBefore, slotStartDate } from "./format";
 import { canAfford } from "./budget";
 import {
   consumeRecupero,
@@ -61,14 +57,14 @@ const SLOT_SELECT = `
   LEFT JOIN users du ON du.id = a.docente_id
 `;
 
-export function listSlots(): SlotListItem[] {
-  expireOverdueAssignments();
-  return getDb()
-    .prepare(`${SLOT_SELECT} ORDER BY s.date DESC, s.start_time DESC`)
-    .all() as SlotListItem[];
+export async function listSlots(): Promise<SlotListItem[]> {
+  await expireOverdueAssignments();
+  return dbAll<SlotListItem>(
+    `${SLOT_SELECT} ORDER BY s.date DESC, s.start_time DESC`
+  );
 }
 
-export function createSlot(input: {
+export async function createSlot(input: {
   date: string;
   start_time: string;
   end_time: string;
@@ -85,15 +81,13 @@ export function createSlot(input: {
 }) {
   const visa: VisaStatus =
     input.actor.role === "dirigente" ? "approved" : "awaiting";
-  const info = getDb()
-    .prepare(
-      `INSERT INTO slots (
-         date, start_time, end_time, ora, fascia,
-         classe_id, sede_id, classe_name, sede_name,
-         note, motivo, importo_eur, visa_status, created_by, created_role
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+  const info = await dbRun(
+    `INSERT INTO slots (
+       date, start_time, end_time, ora, fascia,
+       classe_id, sede_id, classe_name, sede_name,
+       note, motivo, importo_eur, visa_status, created_by, created_role
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
       input.date,
       input.start_time,
       input.end_time,
@@ -108,49 +102,57 @@ export function createSlot(input: {
       input.importo_eur,
       visa,
       input.actor.id,
-      input.actor.role
-    );
-  return Number(info.lastInsertRowid);
+      input.actor.role,
+    ]
+  );
+  return info.lastInsertRowid;
 }
 
-export function deleteSlot(slotId: number) {
-  getDb().prepare(`DELETE FROM slots WHERE id = ?`).run(slotId);
+export async function deleteSlot(slotId: number) {
+  await dbRun(`DELETE FROM slots WHERE id = ?`, [slotId]);
 }
 
-export function setVisa(
+export async function setVisa(
   slotId: number,
   decision: "approved" | "rejected",
   note: string | null
 ) {
-  const db = getDb();
-  const slot = db
-    .prepare(`SELECT * FROM slots WHERE id = ?`)
-    .get(slotId) as { visa_status: string } | undefined;
+  const slot = await dbGet<{ visa_status: string }>(
+    `SELECT * FROM slots WHERE id = ?`,
+    [slotId]
+  );
   if (!slot || slot.visa_status !== "awaiting") {
     throw new Error("Questo slot non è in attesa di visto");
   }
-  db.prepare(
-    `UPDATE slots SET visa_status = ?, visa_note = ? WHERE id = ?`
-  ).run(decision, note, slotId);
+  await dbRun(`UPDATE slots SET visa_status = ?, visa_note = ? WHERE id = ?`, [
+    decision,
+    note,
+    slotId,
+  ]);
 
   if (decision === "rejected") {
-    const pending = db
-      .prepare(
-        `SELECT id, docente_id, is_recupero FROM assignments WHERE slot_id = ? AND status = 'pending'`
-      )
-      .all(slotId) as { id: number; docente_id: string; is_recupero: number }[];
+    const pending = await dbAll<{
+      id: number;
+      docente_id: string;
+      is_recupero: number;
+    }>(
+      `SELECT id, docente_id, is_recupero FROM assignments WHERE slot_id = ? AND status = 'pending'`,
+      [slotId]
+    );
     for (const a of pending) {
-      restoreRecupero(a.docente_id, !!a.is_recupero);
-      db.prepare(
-        `UPDATE assignments SET status = 'cancelled', responded_at = datetime('now') WHERE id = ?`
-      ).run(a.id);
+      await restoreRecupero(a.docente_id, !!a.is_recupero);
+      await dbRun(
+        `UPDATE assignments SET status = 'cancelled', responded_at = datetime('now') WHERE id = ?`,
+        [a.id]
+      );
     }
   } else {
     // ufficio → confirmed on visa
-    db.prepare(
+    await dbRun(
       `UPDATE assignments SET status = 'confirmed', responded_at = datetime('now')
-       WHERE slot_id = ? AND status = 'pending' AND is_ufficio = 1`
-    ).run(slotId);
+       WHERE slot_id = ? AND status = 'pending' AND is_ufficio = 1`,
+      [slotId]
+    );
   }
 }
 
@@ -162,18 +164,19 @@ function assignWindow(date: string, start: string) {
   return { startDt, acceptDeadline, assignDeadline, now };
 }
 
-export function listTeachersForSlot(slot: {
+export async function listTeachersForSlot(slot: {
   sede_id: number | null;
   fascia: "mattina" | "pomeriggio";
   date: string;
   ora: number;
-}): TeacherAssignOption[] {
-  return listCandidatiForSlot({
+}): Promise<TeacherAssignOption[]> {
+  const candidati = await listCandidatiForSlot({
     sede_id: slot.sede_id,
     fascia: slot.fascia,
     date: slot.date,
     ora: slot.ora,
-  })
+  });
+  return candidati
     .filter((c) => c.available)
     .map((c) => ({
       id: c.id,
@@ -184,50 +187,45 @@ export function listTeachersForSlot(slot: {
     }));
 }
 
-export function listAllTeachersWithRecuperi(): TeacherAssignOption[] {
-  return (
-    getDb()
-      .prepare(
-        `SELECT u.id, u.name, u.email, COALESCE(r.ore, 0) AS ore_recupero
-         FROM users u
-         LEFT JOIN recuperi r ON r.user_id = u.id
-         WHERE u.role = 'docente' AND u.active = 1
-         ORDER BY ore_recupero DESC, u.name COLLATE NOCASE`
-      )
-      .all() as {
-      id: string;
-      name: string;
-      email: string;
-      ore_recupero: number;
-    }[]
-  ).map((t) => ({
+export async function listAllTeachersWithRecuperi(): Promise<
+  TeacherAssignOption[]
+> {
+  const rows = await dbAll<{
+    id: string;
+    name: string;
+    email: string;
+    ore_recupero: number;
+  }>(
+    `SELECT u.id, u.name, u.email, COALESCE(r.ore, 0) AS ore_recupero
+     FROM users u
+     LEFT JOIN recuperi r ON r.user_id = u.id
+     WHERE u.role = 'docente' AND u.active = 1
+     ORDER BY ore_recupero DESC, u.name COLLATE NOCASE`
+  );
+  return rows.map((t) => ({
     ...t,
-    priority: t.ore_recupero > 0,
+    ore_recupero: Number(t.ore_recupero),
+    priority: Number(t.ore_recupero) > 0,
   }));
 }
 
-export function assignTeacher(input: {
+export async function assignTeacher(input: {
   slotId: number;
   docenteId: string;
   actor: SessionUser;
   allowOutsideDisponibilita?: boolean;
 }) {
   if (!canAssign(input.actor.role)) throw new Error("Non autorizzato");
-  const db = getDb();
-  const slot = db
-    .prepare(`SELECT * FROM slots WHERE id = ?`)
-    .get(input.slotId) as
-    | {
-        id: number;
-        date: string;
-        start_time: string;
-        sede_id: number | null;
-        fascia: "mattina" | "pomeriggio";
-        ora: number;
-        visa_status: VisaStatus;
-        importo_eur: number;
-      }
-    | undefined;
+  const slot = await dbGet<{
+    id: number;
+    date: string;
+    start_time: string;
+    sede_id: number | null;
+    fascia: "mattina" | "pomeriggio";
+    ora: number;
+    visa_status: VisaStatus;
+    importo_eur: number;
+  }>(`SELECT * FROM slots WHERE id = ?`, [input.slotId]);
   if (!slot) throw new Error("Slot non trovato");
   if (slot.visa_status === "rejected") throw new Error("Visto rifiutato");
 
@@ -236,20 +234,20 @@ export function assignTeacher(input: {
     throw new Error("Troppo tardi per assegnare (limite 10 minuti prima)");
   }
 
-  const active = db
-    .prepare(
-      `SELECT id FROM assignments WHERE slot_id = ? AND status IN ('pending','confirmed')`
-    )
-    .get(slot.id);
+  const active = await dbGet<{ id: number }>(
+    `SELECT id FROM assignments WHERE slot_id = ? AND status IN ('pending','confirmed')`,
+    [slot.id]
+  );
   if (active) throw new Error("Slot già assegnato");
 
   if (!input.allowOutsideDisponibilita) {
-    const ok = listCandidatiForSlot({
+    const candidati = await listCandidatiForSlot({
       sede_id: slot.sede_id,
       fascia: slot.fascia,
       date: slot.date,
       ora: slot.ora,
-    }).some((c) => c.id === input.docenteId && c.available);
+    });
+    const ok = candidati.some((c) => c.id === input.docenteId && c.available);
     if (!ok) {
       throw new Error(
         "Il docente non è disponibile per questo plesso, giorno e ora"
@@ -257,9 +255,9 @@ export function assignTeacher(input: {
     }
   }
 
-  const pay = resolvePagamento(input.docenteId);
+  const pay = await resolvePagamento(input.docenteId);
   if (!pay.isRecupero) {
-    if (!canAfford(slot.importo_eur)) {
+    if (!(await canAfford(slot.importo_eur))) {
       throw new Error("Budget insufficiente");
     }
   }
@@ -270,50 +268,51 @@ export function assignTeacher(input: {
     status = "confirmed";
   }
 
-  if (pay.isRecupero) consumeRecupero(input.docenteId);
+  if (pay.isRecupero) await consumeRecupero(input.docenteId);
 
-  db.prepare(
+  await dbRun(
     `INSERT INTO assignments (
        slot_id, docente_id, status, is_ufficio, is_recupero,
        assigned_by, confirm_deadline
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    slot.id,
-    input.docenteId,
-    status,
-    isUfficio,
-    pay.isRecupero ? 1 : 0,
-    input.actor.id,
-    win.acceptDeadline.toISOString()
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      slot.id,
+      input.docenteId,
+      status,
+      isUfficio,
+      pay.isRecupero ? 1 : 0,
+      input.actor.id,
+      win.acceptDeadline.toISOString(),
+    ]
   );
 
-  db.prepare(
-    `UPDATE proposte SET status = 'rejected' WHERE slot_id = ? AND status = 'pending'`
-  ).run(slot.id);
+  await dbRun(
+    `UPDATE proposte SET status = 'rejected' WHERE slot_id = ? AND status = 'pending'`,
+    [slot.id]
+  );
 }
 
-export function removeAssignment(slotId: number, actor: SessionUser) {
+export async function removeAssignment(slotId: number, actor: SessionUser) {
   if (!canAssign(actor.role)) throw new Error("Non autorizzato");
-  const db = getDb();
-  const a = db
-    .prepare(
-      `SELECT * FROM assignments WHERE slot_id = ? AND status IN ('pending','confirmed')
-       ORDER BY assigned_at DESC LIMIT 1`
-    )
-    .get(slotId) as
-    | {
-        id: number;
-        docente_id: string;
-        is_recupero: number;
-        status: string;
-        is_ufficio: number;
-      }
-    | undefined;
+  const a = await dbGet<{
+    id: number;
+    docente_id: string;
+    is_recupero: number;
+    status: string;
+    is_ufficio: number;
+  }>(
+    `SELECT * FROM assignments WHERE slot_id = ? AND status IN ('pending','confirmed')
+     ORDER BY assigned_at DESC LIMIT 1`,
+    [slotId]
+  );
   if (!a) throw new Error("Nessuna assegnazione attiva");
 
-  const slot = db
-    .prepare(`SELECT date, start_time FROM slots WHERE id = ?`)
-    .get(slotId) as { date: string; start_time: string };
+  const slot = await dbGet<{ date: string; start_time: string }>(
+    `SELECT date, start_time FROM slots WHERE id = ?`,
+    [slotId]
+  );
+  if (!slot) throw new Error("Slot non trovato");
+
   const win = assignWindow(slot.date, slot.start_time);
   if (win.now > win.assignDeadline.getTime()) {
     throw new Error("Troppo tardi per rimuovere");
@@ -322,36 +321,33 @@ export function removeAssignment(slotId: number, actor: SessionUser) {
     throw new Error("Assegnazione già accettata dal docente");
   }
 
-  restoreRecupero(a.docente_id, !!a.is_recupero);
-  db.prepare(
-    `UPDATE assignments SET status = 'cancelled', responded_at = datetime('now') WHERE id = ?`
-  ).run(a.id);
+  await restoreRecupero(a.docente_id, !!a.is_recupero);
+  await dbRun(
+    `UPDATE assignments SET status = 'cancelled', responded_at = datetime('now') WHERE id = ?`,
+    [a.id]
+  );
 }
 
-export function teacherRespond(
+export async function teacherRespond(
   assignmentId: number,
   docenteId: string,
   accept: boolean,
   refuseMotivo?: string | null
 ) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT a.*, s.date, s.start_time, s.visa_status
-       FROM assignments a JOIN slots s ON s.id = a.slot_id WHERE a.id = ?`
-    )
-    .get(assignmentId) as
-    | {
-        id: number;
-        docente_id: string;
-        status: string;
-        is_ufficio: number;
-        is_recupero: number;
-        date: string;
-        start_time: string;
-        visa_status: string;
-      }
-    | undefined;
+  const row = await dbGet<{
+    id: number;
+    docente_id: string;
+    status: string;
+    is_ufficio: number;
+    is_recupero: number;
+    date: string;
+    start_time: string;
+    visa_status: string;
+  }>(
+    `SELECT a.*, s.date, s.start_time, s.visa_status
+     FROM assignments a JOIN slots s ON s.id = a.slot_id WHERE a.id = ?`,
+    [assignmentId]
+  );
   if (!row || row.docente_id !== docenteId) {
     throw new Error("Assegnazione non trovata");
   }
@@ -375,31 +371,23 @@ export function teacherRespond(
     if (motivo.length < 3) {
       throw new Error("Indica il motivo del rifiuto (obbligatorio)");
     }
-    restoreRecupero(row.docente_id, !!row.is_recupero);
-    db.prepare(
-      `UPDATE assignments SET status = 'refused', responded_at = datetime('now'), refuse_motivo = ? WHERE id = ?`
-    ).run(motivo, assignmentId);
+    await restoreRecupero(row.docente_id, !!row.is_recupero);
+    await dbRun(
+      `UPDATE assignments SET status = 'refused', responded_at = datetime('now'), refuse_motivo = ? WHERE id = ?`,
+      [motivo, assignmentId]
+    );
     return;
   }
 
-  db.prepare(
-    `UPDATE assignments SET status = 'confirmed', responded_at = datetime('now'), refuse_motivo = NULL WHERE id = ?`
-  ).run(assignmentId);
+  await dbRun(
+    `UPDATE assignments SET status = 'confirmed', responded_at = datetime('now'), refuse_motivo = NULL WHERE id = ?`,
+    [assignmentId]
+  );
 }
 
-export function listTeacherAssignments(docenteId: string) {
-  expireOverdueAssignments();
-  return getDb()
-    .prepare(
-      `SELECT a.*, s.date, s.start_time, s.end_time, s.ora, s.fascia,
-              s.classe_name, s.sede_name, s.visa_status, s.motivo, s.importo_eur
-       FROM assignments a
-       JOIN slots s ON s.id = a.slot_id
-       WHERE a.docente_id = ?
-         AND a.status IN ('pending','confirmed','refused','expired','cancelled')
-       ORDER BY s.date DESC, s.start_time DESC`
-    )
-    .all(docenteId) as Array<{
+export async function listTeacherAssignments(docenteId: string) {
+  await expireOverdueAssignments();
+  return dbAll<{
     id: number;
     slot_id: number;
     status: AssignmentStatus;
@@ -417,29 +405,35 @@ export function listTeacherAssignments(docenteId: string) {
     visa_status: VisaStatus;
     motivo: string | null;
     importo_eur: number;
-  }>;
+  }>(
+    `SELECT a.*, s.date, s.start_time, s.end_time, s.ora, s.fascia,
+            s.classe_name, s.sede_name, s.visa_status, s.motivo, s.importo_eur
+     FROM assignments a
+     JOIN slots s ON s.id = a.slot_id
+     WHERE a.docente_id = ?
+       AND a.status IN ('pending','confirmed','refused','expired','cancelled')
+     ORDER BY s.date DESC, s.start_time DESC`,
+    [docenteId]
+  );
 }
 
-export type TeacherAssignmentRow = ReturnType<
-  typeof listTeacherAssignments
+export type TeacherAssignmentRow = Awaited<
+  ReturnType<typeof listTeacherAssignments>
 >[number];
 
-export function getTeacherWithRecupero(id: string) {
-  return getDb()
-    .prepare(
-      `SELECT u.*, COALESCE(r.ore, 0) AS ore_recupero
-       FROM users u LEFT JOIN recuperi r ON r.user_id = u.id
-       WHERE u.id = ?`
-    )
-    .get(id) as
-    | {
-        id: string;
-        name: string;
-        email: string;
-        role: string;
-        ore_recupero: number;
-      }
-    | undefined;
+export async function getTeacherWithRecupero(id: string) {
+  return dbGet<{
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+    ore_recupero: number;
+  }>(
+    `SELECT u.*, COALESCE(r.ore, 0) AS ore_recupero
+     FROM users u LEFT JOIN recuperi r ON r.user_id = u.id
+     WHERE u.id = ?`,
+    [id]
+  );
 }
 
 export function groupTeacherAssignments(rows: TeacherAssignmentRow[]) {
@@ -461,8 +455,8 @@ export function groupTeacherAssignments(rows: TeacherAssignmentRow[]) {
   return { inCorso, future, svolte };
 }
 
-export function teacherHoursSummary(docenteId: string) {
-  return groupTeacherAssignments(listTeacherAssignments(docenteId));
+export async function teacherHoursSummary(docenteId: string) {
+  return groupTeacherAssignments(await listTeacherAssignments(docenteId));
 }
 
 export function isStaff(role: import("./types").Role) {
@@ -473,19 +467,9 @@ export function isStaff(role: import("./types").Role) {
   );
 }
 
-export function listOpenSlotsForTeachers(docenteId?: string) {
-  expireOverdueAssignments();
-  const rows = getDb()
-    .prepare(
-      `SELECT s.* FROM slots s
-       WHERE s.visa_status != 'rejected'
-         AND NOT EXISTS (
-           SELECT 1 FROM assignments a
-           WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed')
-         )
-       ORDER BY s.date ASC, s.start_time ASC`
-    )
-    .all() as Array<{
+export async function listOpenSlotsForTeachers(docenteId?: string) {
+  await expireOverdueAssignments();
+  const rows = await dbAll<{
     id: number;
     date: string;
     start_time: string;
@@ -497,19 +481,32 @@ export function listOpenSlotsForTeachers(docenteId?: string) {
     sede_name: string | null;
     motivo: string | null;
     visa_status: VisaStatus;
-  }>;
+  }>(
+    `SELECT s.* FROM slots s
+     WHERE s.visa_status != 'rejected'
+       AND NOT EXISTS (
+         SELECT 1 FROM assignments a
+         WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed')
+       )
+     ORDER BY s.date ASC, s.start_time ASC`
+  );
 
   if (!docenteId) return rows;
 
-  return rows.filter((s) => {
-    if (!s.sede_id) return false;
-    return listCandidatiForSlot({
+  const filtered: typeof rows = [];
+  for (const s of rows) {
+    if (!s.sede_id) continue;
+    const candidati = await listCandidatiForSlot({
       sede_id: s.sede_id,
       fascia: s.fascia,
       date: s.date,
       ora: s.ora,
-    }).some((c) => c.id === docenteId && c.available);
-  });
+    });
+    if (candidati.some((c) => c.id === docenteId && c.available)) {
+      filtered.push(s);
+    }
+  }
+  return filtered;
 }
 
 // legacy alias used by page.tsx

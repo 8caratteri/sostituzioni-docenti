@@ -1,55 +1,58 @@
-import { getDb } from "./db";
+import { dbGet, dbRun } from "./db";
 import { getBudget } from "./budget";
 
-export function getOreRecupero(userId: string): number {
-  const row = getDb()
-    .prepare(`SELECT ore FROM recuperi WHERE user_id = ?`)
-    .get(userId) as { ore: number } | undefined;
-  return row?.ore ?? 0;
+export async function getOreRecupero(userId: string): Promise<number> {
+  const row = await dbGet<{ ore: number }>(
+    `SELECT ore FROM recuperi WHERE user_id = ?`,
+    [userId]
+  );
+  return Number(row?.ore ?? 0);
 }
 
-export function setOreRecupero(userId: string, ore: number) {
+export async function setOreRecupero(userId: string, ore: number) {
   const n = Math.max(0, Number(ore) || 0);
-  getDb()
-    .prepare(
-      `INSERT INTO recuperi (user_id, ore, updated_at) VALUES (?, ?, datetime('now'))
-       ON CONFLICT(user_id) DO UPDATE SET ore = excluded.ore, updated_at = datetime('now')`
-    )
-    .run(userId, n);
+  await dbRun(
+    `INSERT INTO recuperi (user_id, ore, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET ore = excluded.ore, updated_at = datetime('now')`,
+    [userId, n]
+  );
 }
 
 /** Decide se l'assegnazione è recupero (0 €) o a pagamento. */
-export function resolvePagamento(docenteId: string): {
+export async function resolvePagamento(docenteId: string): Promise<{
   isRecupero: boolean;
   importoEur: number;
-} {
-  const ore = getOreRecupero(docenteId);
+}> {
+  const ore = await getOreRecupero(docenteId);
   if (ore > 0) {
     return { isRecupero: true, importoEur: 0 };
   }
-  const budget = getBudget();
+  const budget = await getBudget();
   return { isRecupero: false, importoEur: budget.tariff_eur };
 }
 
 /** Scala 1 ora di recupero all'assegnazione. */
-export function consumeRecupero(docenteId: string): void {
-  const db = getDb();
-  const ore = getOreRecupero(docenteId);
+export async function consumeRecupero(docenteId: string): Promise<void> {
+  const ore = await getOreRecupero(docenteId);
   if (ore <= 0) return;
-  db.prepare(
-    `UPDATE recuperi SET ore = ?, updated_at = datetime('now') WHERE user_id = ?`
-  ).run(Math.max(0, ore - 1), docenteId);
+  await dbRun(
+    `UPDATE recuperi SET ore = ?, updated_at = datetime('now') WHERE user_id = ?`,
+    [Math.max(0, ore - 1), docenteId]
+  );
 }
 
 /** Restituisce l'ora di recupero se l'assegnazione era un recupero. */
-export function restoreRecupero(docenteId: string, wasRecupero: boolean): void {
+export async function restoreRecupero(
+  docenteId: string,
+  wasRecupero: boolean
+): Promise<void> {
   if (!wasRecupero) return;
-  const db = getDb();
-  const ore = getOreRecupero(docenteId);
-  db.prepare(
+  const ore = await getOreRecupero(docenteId);
+  await dbRun(
     `INSERT INTO recuperi (user_id, ore, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(user_id) DO UPDATE SET ore = ?, updated_at = datetime('now')`
-  ).run(docenteId, ore + 1, ore + 1);
+     ON CONFLICT(user_id) DO UPDATE SET ore = ?, updated_at = datetime('now')`,
+    [docenteId, ore + 1, ore + 1]
+  );
 }
 
 export function effectiveImporto(

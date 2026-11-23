@@ -8,7 +8,7 @@ import { listTeacherAssignments } from "@/lib/slots";
 
 export default async function DocentePage() {
   const session = await auth();
-  const rows = listTeacherAssignments(session!.user!.id);
+  const rows = await listTeacherAssignments(session!.user!.id);
 
   const pending = rows.filter((r) => r.status === "pending");
   const confirmed = rows.filter((r) => r.status === "confirmed");

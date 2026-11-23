@@ -1,18 +1,44 @@
-import Database from "better-sqlite3";
+import {
+  createClient,
+  type Client,
+  type InArgs,
+  type InStatement,
+} from "@libsql/client";
 import fs from "fs";
 import path from "path";
 
-/** Produzione Railway: SQLITE_PATH=/data/sostituzioni.sqlite (volume su /data). */
+const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
 const dbPath = process.env.SQLITE_PATH
   ? path.resolve(process.env.SQLITE_PATH)
   : path.join(process.cwd(), "data", "sostituzioni.sqlite");
 const dataDir = path.dirname(dbPath);
+const isLocalFile = !tursoUrl;
 
-let _db: Database.Database | null = null;
+let _client: Client | null = null;
+let _initPromise: Promise<Client> | null = null;
 
-function ensureSchema(db: Database.Database) {
-  db.exec(`
-    PRAGMA journal_mode = WAL;
+function createLibsqlClient(): Client {
+  if (tursoUrl) {
+    return createClient({
+      url: tursoUrl,
+      authToken: tursoToken || undefined,
+    });
+  }
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  return createClient({
+    url: `file:${dbPath.replace(/\\/g, "/")}`,
+  });
+}
+
+async function ensureSchema(client: Client) {
+  if (isLocalFile) {
+    await client.execute("PRAGMA journal_mode = WAL;");
+  }
+  await client.executeMultiple(`
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS users (
@@ -129,15 +155,10 @@ function ensureSchema(db: Database.Database) {
 
 type Cell = [sede: string, fascia: "mattina" | "pomeriggio", weekday: number, ...ore: number[]];
 
-function seedIfEmpty(db: Database.Database) {
-  const count = db.prepare("SELECT COUNT(*) AS c FROM users").get() as {
-    c: number;
-  };
-  if (count.c > 0) return;
-
-  const insertUser = db.prepare(
-    `INSERT INTO users (id, email, name, role) VALUES (@id, @email, @name, @role)`
-  );
+async function seedIfEmpty(client: Client) {
+  const countRes = await client.execute("SELECT COUNT(*) AS c FROM users");
+  const count = Number((countRes.rows[0] as unknown as { c: number })?.c ?? 0);
+  if (count > 0) return;
 
   const users = [
     {
@@ -229,72 +250,92 @@ function seedIfEmpty(db: Database.Database) {
     "del-nero": 0,
   };
 
-  const tx = db.transaction(() => {
-    for (const u of users) insertUser.run(u);
+  const tx = await client.transaction("write");
+  try {
+    for (const u of users) {
+      await tx.execute({
+        sql: `INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)`,
+        args: [u.id, u.email, u.name, u.role],
+      });
+    }
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO budget (id, total_eur, tariff_eur) VALUES (1, 5000, 35)`
-    ).run();
-
-    const insSede = db.prepare(
-      `INSERT INTO sedi (name, fascia_default) VALUES (?, ?)`
     );
-    insSede.run("Carrara", "mattina");
-    insSede.run("Massa", "pomeriggio");
-    insSede.run("Aulla", "mista");
 
-    const sedeId = (name: string) =>
-      (
-        db.prepare(`SELECT id FROM sedi WHERE name = ?`).get(name) as {
-          id: number;
-        }
-      ).id;
+    await tx.execute({
+      sql: `INSERT INTO sedi (name, fascia_default) VALUES (?, ?)`,
+      args: ["Carrara", "mattina"],
+    });
+    await tx.execute({
+      sql: `INSERT INTO sedi (name, fascia_default) VALUES (?, ?)`,
+      args: ["Massa", "pomeriggio"],
+    });
+    await tx.execute({
+      sql: `INSERT INTO sedi (name, fascia_default) VALUES (?, ?)`,
+      args: ["Aulla", "mista"],
+    });
 
-    const insClasse = db.prepare(
-      `INSERT INTO classi (name, sede_id, fascia) VALUES (?, ?, ?)`
-    );
-    insClasse.run("Mattina", sedeId("Carrara"), "mattina");
-    insClasse.run("Pomeriggio", sedeId("Massa"), "pomeriggio");
-    insClasse.run("Mattina", sedeId("Aulla"), "mattina");
-    insClasse.run("Pomeriggio", sedeId("Aulla"), "pomeriggio");
+    const sediRes = await tx.execute(`SELECT id, name FROM sedi`);
+    const sedeMap = new Map<string, number>();
+    for (const r of sediRes.rows) {
+      const row = r as unknown as { id: number; name: string };
+      sedeMap.set(row.name, Number(row.id));
+    }
+    const sedeId = (name: string) => {
+      const id = sedeMap.get(name);
+      if (!id) throw new Error(`Sede mancante: ${name}`);
+      return id;
+    };
 
-    const insDisp = db.prepare(
-      `INSERT OR IGNORE INTO disponibilita_ore (user_id, sede_id, fascia, weekday, ora)
-       VALUES (?, ?, ?, ?, ?)`
-    );
+    const classiSeed: [string, string, "mattina" | "pomeriggio"][] = [
+      ["Mattina", "Carrara", "mattina"],
+      ["Pomeriggio", "Massa", "pomeriggio"],
+      ["Mattina", "Aulla", "mattina"],
+      ["Pomeriggio", "Aulla", "pomeriggio"],
+    ];
+    for (const [cname, sname, fascia] of classiSeed) {
+      await tx.execute({
+        sql: `INSERT INTO classi (name, sede_id, fascia) VALUES (?, ?, ?)`,
+        args: [cname, sedeId(sname), fascia],
+      });
+    }
+
     for (const [uid, cells] of Object.entries(disp)) {
       for (const [sede, fascia, weekday, ...ore] of cells) {
         const sid = sedeId(sede);
         for (const ora of ore) {
-          insDisp.run(uid, sid, fascia, weekday, ora);
+          await tx.execute({
+            sql: `INSERT OR IGNORE INTO disponibilita_ore (user_id, sede_id, fascia, weekday, ora)
+                  VALUES (?, ?, ?, ?, ?)`,
+            args: [uid, sid, fascia, weekday, ora],
+          });
         }
       }
     }
 
-    const insRec = db.prepare(
-      `INSERT INTO recuperi (user_id, ore) VALUES (?, ?)`
-    );
     for (const [uid, ore] of Object.entries(recuperiSeed)) {
-      insRec.run(uid, ore);
+      await tx.execute({
+        sql: `INSERT INTO recuperi (user_id, ore) VALUES (?, ?)`,
+        args: [uid, ore],
+      });
     }
-  });
 
-  tx();
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback();
+    throw err;
+  }
 }
 
 /** Migrazioni leggere se DB vecchio / incompleto. */
-function migrate(db: Database.Database) {
-  const userCols = db.prepare(`PRAGMA table_info(users)`).all() as {
-    name: string;
-  }[];
-  // Se lo schema vecchio senza vicepreside, ricostruiamo da zero in demo.
-  const hasVice = db
-    .prepare(
-      `SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`
-    )
-    .get() as { sql: string } | undefined;
+async function migrate(client: Client) {
+  const hasViceRes = await client.execute(
+    `SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`
+  );
+  const hasVice = hasViceRes.rows[0] as unknown as { sql: string } | undefined;
   if (hasVice?.sql && !hasVice.sql.includes("vicepreside")) {
-    db.exec(`
+    await client.executeMultiple(`
       PRAGMA foreign_keys = OFF;
       DROP TABLE IF EXISTS nav_seen;
       DROP TABLE IF EXISTS proposte;
@@ -309,60 +350,112 @@ function migrate(db: Database.Database) {
       DROP TABLE IF EXISTS users;
       PRAGMA foreign_keys = ON;
     `);
-    ensureSchema(db);
-    seedIfEmpty(db);
+    await ensureSchema(client);
+    await seedIfEmpty(client);
     return;
   }
 
-  void userCols;
-  const tables = (
-    db
-      .prepare(
-        `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
-      )
-      .all() as { name: string }[]
-  ).map((t) => t.name);
-  if (!tables.includes("disponibilita_ore")) {
-    ensureSchema(db);
+  const tablesRes = await client.execute(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
+  );
+  const tables = (tablesRes.rows as unknown as { name: string }[]).map(
+    (t) => t.name
+  );
+  if (
+    !tables.includes("disponibilita_ore") ||
+    !tables.includes("proposte") ||
+    !tables.includes("recuperi") ||
+    !tables.includes("nav_seen")
+  ) {
+    await ensureSchema(client);
   }
-  if (!tables.includes("proposte")) ensureSchema(db);
-  if (!tables.includes("recuperi")) ensureSchema(db);
-  if (!tables.includes("nav_seen")) ensureSchema(db);
 
   // Align nav_seen column name if agent created "section"
   try {
-    const cols = db.prepare(`PRAGMA table_info(nav_seen)`).all() as {
-      name: string;
-    }[];
-    if (cols.some((c) => c.name === "section") && !cols.some((c) => c.name === "channel")) {
-      db.exec(`ALTER TABLE nav_seen RENAME COLUMN section TO channel`);
+    const colsRes = await client.execute(`PRAGMA table_info(nav_seen)`);
+    const cols = colsRes.rows as unknown as { name: string }[];
+    if (
+      cols.some((c) => c.name === "section") &&
+      !cols.some((c) => c.name === "channel")
+    ) {
+      await client.execute(`ALTER TABLE nav_seen RENAME COLUMN section TO channel`);
     }
   } catch {
     /* ignore */
   }
 }
 
-export function getDb(): Database.Database {
-  if (_db) return _db;
-  if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-  _db = new Database(dbPath);
-  ensureSchema(_db);
-  migrate(_db);
-  seedIfEmpty(_db);
-  return _db;
+export async function getDb(): Promise<Client> {
+  if (_initPromise) return _initPromise;
+  _initPromise = (async () => {
+    const client = _client ?? createLibsqlClient();
+    _client = client;
+    await ensureSchema(client);
+    await migrate(client);
+    await seedIfEmpty(client);
+    return client;
+  })();
+  try {
+    return await _initPromise;
+  } catch (err) {
+    _initPromise = null;
+    throw err;
+  }
+}
+
+export async function dbAll<T>(sql: string, args: InArgs = []): Promise<T[]> {
+  const client = await getDb();
+  const res = await client.execute({ sql, args });
+  return res.rows as unknown as T[];
+}
+
+export async function dbGet<T>(
+  sql: string,
+  args: InArgs = []
+): Promise<T | undefined> {
+  const client = await getDb();
+  const res = await client.execute({ sql, args });
+  return res.rows[0] as unknown as T | undefined;
+}
+
+export async function dbRun(
+  sql: string,
+  args: InArgs = []
+): Promise<{ rowsAffected: number; lastInsertRowid: number }> {
+  const client = await getDb();
+  const res = await client.execute({ sql, args });
+  return {
+    rowsAffected: res.rowsAffected,
+    lastInsertRowid:
+      res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : 0,
+  };
+}
+
+export async function dbBatch(statements: InStatement[]): Promise<void> {
+  if (statements.length === 0) return;
+  const client = await getDb();
+  await client.batch(statements, "write");
+}
+
+export async function dbExec(sql: string): Promise<void> {
+  const client = await getDb();
+  await client.executeMultiple(sql);
 }
 
 export function getDbPath() {
-  return dbPath;
+  return tursoUrl || dbPath;
 }
 
 export function resetDbForDemo() {
-  if (_db) {
-    _db.close();
-    _db = null;
+  if (_client) {
+    _client.close();
+    _client = null;
   }
-  for (const ext of ["", "-wal", "-shm"]) {
-    const p = dbPath + ext;
-    if (fs.existsSync(p)) fs.unlinkSync(p);
+  _initPromise = null;
+  if (isLocalFile) {
+    for (const ext of ["", "-wal", "-shm"]) {
+      const p = dbPath + ext;
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
   }
 }

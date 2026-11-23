@@ -14,18 +14,43 @@ import {
   canCreateSlot,
   canVisa,
 } from "@/lib/permissions";
-import { listProposteForSlot } from "@/lib/proposte";
+import {
+  listPendingProposteBySlots,
+  type PropostaListItem,
+} from "@/lib/proposte";
 import { labelOra } from "@/lib/slot-time";
 import { listSlots } from "@/lib/slots";
+import type { Candidato } from "@/lib/types";
 
 export default async function AdminSlotsPage() {
   const session = await auth();
   const role = session!.user!.role;
-  const slots = listSlots();
+  const slots = await listSlots();
   const groups = groupSlotsByMonth(slots);
   const showAssign = canAssign(role);
   const showCreate = canCreateSlot(role);
   const showVisa = canVisa(role);
+
+  const proposteBySlot = showAssign
+    ? await listPendingProposteBySlots(slots.map((s) => s.id))
+    : new Map<number, PropostaListItem[]>();
+
+  const candidatiBySlot = new Map<number, Candidato[]>();
+  if (showAssign) {
+    await Promise.all(
+      slots.map(async (s) => {
+        candidatiBySlot.set(
+          s.id,
+          await listCandidatiForSlot({
+            sede_id: s.sede_id,
+            fascia: s.fascia,
+            date: s.date,
+            ora: s.ora,
+          })
+        );
+      })
+    );
+  }
 
   return (
     <>
@@ -81,14 +106,11 @@ export default async function AdminSlotsPage() {
             <tbody>
               {g.slots.map((s) => {
                 const candidati = showAssign
-                  ? listCandidatiForSlot({
-                      sede_id: s.sede_id,
-                      fascia: s.fascia,
-                      date: s.date,
-                      ora: s.ora,
-                    })
+                  ? candidatiBySlot.get(s.id) ?? []
                   : [];
-                const proposte = showAssign ? listProposteForSlot(s.id) : [];
+                const proposte = showAssign
+                  ? proposteBySlot.get(s.id) ?? []
+                  : [];
                 const euro = effectiveImporto(s.importo_eur, s.is_recupero);
                 return (
                   <tr key={s.id}>

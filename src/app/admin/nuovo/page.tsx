@@ -11,6 +11,8 @@ export default async function NuovoSlotPage() {
     redirect("/admin");
   }
 
+  const [sedi, classi] = await Promise.all([listSedi(), listClassi()]);
+
   return (
     <>
       <p>
@@ -20,7 +22,7 @@ export default async function NuovoSlotPage() {
       <p className="page-lead">
         Scegli la data dal calendario, poi plesso, classe e ora didattica (1–5).
       </p>
-      <NuovoSlotForm sedi={listSedi()} classi={listClassi()} />
+      <NuovoSlotForm sedi={sedi} classi={classi} />
     </>
   );
 }

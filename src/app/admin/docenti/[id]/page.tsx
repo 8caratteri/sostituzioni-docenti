@@ -21,10 +21,10 @@ export default async function DocenteSchedaPage({
     redirect("/admin");
   }
   const { id } = await params;
-  const teacher = getTeacherWithRecupero(id);
+  const teacher = await getTeacherWithRecupero(id);
   if (!teacher) notFound();
 
-  const rows = listTeacherAssignments(id);
+  const rows = await listTeacherAssignments(id);
   const { inCorso, future, svolte } = groupTeacherAssignments(rows);
 
   function Section({

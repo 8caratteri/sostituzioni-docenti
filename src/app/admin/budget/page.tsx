@@ -10,7 +10,7 @@ export default async function BudgetPage() {
   const session = await auth();
   if (!canManageBudget(session!.user!.role)) redirect("/admin");
 
-  const b = getBudgetSummary();
+  const b = await getBudgetSummary();
 
   return (
     <>

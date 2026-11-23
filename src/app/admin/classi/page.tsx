@@ -16,8 +16,7 @@ export default async function ClassiPage() {
   if (!session?.user || !canManageCatalog(session.user.role)) {
     redirect("/admin");
   }
-  const sedi = listSedi();
-  const classi = listClassi();
+  const [sedi, classi] = await Promise.all([listSedi(), listClassi()]);
 
   return (
     <>

@@ -1,7 +1,7 @@
 import { auth } from "@/lib/auth";
 import { actionTeacherPropose } from "@/app/actions";
 import { DateIt } from "@/components/DateIt";
-import { getDb } from "@/lib/db";
+import { dbAll } from "@/lib/db";
 import { formatTimeRange } from "@/lib/format";
 import { labelOra } from "@/lib/slot-time";
 import { listOpenSlotsForTeachers } from "@/lib/slots";
@@ -9,18 +9,16 @@ import { listOpenSlotsForTeachers } from "@/lib/slots";
 export default async function SlotApertiPage() {
   const session = await auth();
   const docenteId = session!.user!.id;
-  const open = listOpenSlotsForTeachers(docenteId);
+  const [open, propRows] = await Promise.all([
+    listOpenSlotsForTeachers(docenteId),
+    dbAll<{ slot_id: number }>(
+      `SELECT slot_id FROM proposte
+       WHERE docente_id = ? AND status = 'pending'`,
+      [docenteId]
+    ),
+  ]);
 
-  const already = new Set(
-    (
-      getDb()
-        .prepare(
-          `SELECT slot_id FROM proposte
-           WHERE docente_id = ? AND status = 'pending'`
-        )
-        .all(docenteId) as { slot_id: number }[]
-    ).map((r) => r.slot_id)
-  );
+  const already = new Set(propRows.map((r) => r.slot_id));
 
   return (
     <>

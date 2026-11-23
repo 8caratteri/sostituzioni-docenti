@@ -5,13 +5,13 @@ import { getDb } from "@/lib/db";
 import { DemoLoginForm } from "@/components/DemoLoginForm";
 
 export default async function LoginPage() {
-  getDb();
+  await getDb();
   const session = await auth();
   if (session?.user) redirect("/");
 
   const demo = process.env.AUTH_DEMO_MODE !== "false";
   const staff = getDemoStaff();
-  const docenti = listDocenti().map((d) => ({
+  const docenti = (await listDocenti()).map((d) => ({
     id: d.id,
     email: d.email,
     name: d.name,

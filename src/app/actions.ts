@@ -13,7 +13,7 @@ import {
   setDisponibilitaOre,
   toggleDisponibilitaCell,
 } from "@/lib/catalog";
-import { getDb } from "@/lib/db";
+import { dbGet, dbRun } from "@/lib/db";
 import { setOreRecupero as setRecuperoPagamento } from "@/lib/pagamento";
 import { markNavSeen, type NavChannel } from "@/lib/notifications";
 import {
@@ -67,23 +67,22 @@ export async function actionCreateSlot(formData: FormData) {
   }
   if (!sede_id || !classe_id) throw new Error("Plesso e classe obbligatori");
 
-  const db = getDb();
-  const sede = db
-    .prepare(`SELECT name FROM sedi WHERE id = ?`)
-    .get(sede_id) as { name: string } | undefined;
-  const classe = db
-    .prepare(`SELECT name, fascia FROM classi WHERE id = ?`)
-    .get(classe_id) as { name: string; fascia: Fascia } | undefined;
-  if (!sede || !classe) throw new Error("Plesso o classe non validi");
+  const [sede, classe, budgetRow] = await Promise.all([
+    dbGet<{ name: string }>(`SELECT name FROM sedi WHERE id = ?`, [sede_id]),
+    dbGet<{ name: string; fascia: Fascia }>(
+      `SELECT name, fascia FROM classi WHERE id = ?`,
+      [classe_id]
+    ),
+    dbGet<{ tariff_eur: number }>(`SELECT tariff_eur FROM budget WHERE id = 1`),
+  ]);
+  if (!sede || !classe || !budgetRow) {
+    throw new Error("Plesso o classe non validi");
+  }
 
   const clock = clockForOra(classe.fascia, oraRaw);
-  const tariff = (
-    db.prepare(`SELECT tariff_eur FROM budget WHERE id = 1`).get() as {
-      tariff_eur: number;
-    }
-  ).tariff_eur;
+  const tariff = budgetRow.tariff_eur;
 
-  createSlot({
+  await createSlot({
     date,
     start_time: clock.start,
     end_time: clock.end,
@@ -109,15 +108,15 @@ export async function actionVisa(formData: FormData) {
   if (decision !== "approved" && decision !== "rejected") {
     throw new Error("Decisione non valida");
   }
-  setVisa(slotId, decision, note);
-  markNavSeen(user.id, "elenco");
+  await setVisa(slotId, decision, note);
+  await markNavSeen(user.id, "elenco");
   revalidateAll();
 }
 
 export async function actionDeleteSlot(formData: FormData) {
   const user = await requireRole("vicepreside", "dirigente");
   if (!canDeleteSlot(user.role)) throw new Error("Non autorizzato");
-  deleteSlot(Number(formData.get("slot_id")));
+  await deleteSlot(Number(formData.get("slot_id")));
   revalidateAll();
 }
 
@@ -129,26 +128,26 @@ export async function actionAssign(formData: FormData) {
     String(formData.get("allow_outside") || "") === "1" ||
     String(formData.get("allow_outside") || "") === "true";
   if (!docenteId) throw new Error("Scegli un docente");
-  assignTeacher({
+  await assignTeacher({
     slotId: Number(formData.get("slot_id")),
     docenteId,
     actor: user,
     allowOutsideDisponibilita: allowOutside,
   });
-  markNavSeen(user.id, "elenco");
+  await markNavSeen(user.id, "elenco");
   revalidateAll();
 }
 
 export async function actionRemove(formData: FormData) {
   const user = await requireRole("vicepreside", "dirigente");
-  removeAssignment(Number(formData.get("slot_id")), user);
-  markNavSeen(user.id, "elenco");
+  await removeAssignment(Number(formData.get("slot_id")), user);
+  await markNavSeen(user.id, "elenco");
   revalidateAll();
 }
 
 export async function actionUpdateBudget(formData: FormData) {
   await requireRole("segreteria", "dirigente");
-  updateBudget(
+  await updateBudget(
     Number(formData.get("total_eur")),
     Number(formData.get("tariff_eur"))
   );
@@ -157,7 +156,7 @@ export async function actionUpdateBudget(formData: FormData) {
 
 export async function actionAddClasse(formData: FormData) {
   await requireRole("segreteria", "dirigente");
-  addClasse(
+  await addClasse(
     String(formData.get("name") || ""),
     Number(formData.get("sede_id")),
     String(formData.get("fascia") || "mattina") as "mattina" | "pomeriggio"
@@ -167,26 +166,26 @@ export async function actionAddClasse(formData: FormData) {
 
 export async function actionDeleteClasse(formData: FormData) {
   await requireRole("segreteria", "dirigente");
-  deleteClasse(Number(formData.get("id")));
+  await deleteClasse(Number(formData.get("id")));
   revalidateAll();
 }
 
 export async function actionAddSede(formData: FormData) {
   await requireRole("segreteria", "dirigente");
-  addSede(String(formData.get("name") || ""));
+  await addSede(String(formData.get("name") || ""));
   revalidateAll();
 }
 
 export async function actionDeleteSede(formData: FormData) {
   await requireRole("segreteria", "dirigente");
-  deleteSede(Number(formData.get("id")));
+  await deleteSede(Number(formData.get("id")));
   revalidateAll();
 }
 
 export async function actionToggleDisponibilita(formData: FormData) {
   const user = await requireRole("vicepreside", "dirigente");
   if (!canManageDisponibilita(user.role)) throw new Error("Non autorizzato");
-  toggleDisponibilitaCell({
+  await toggleDisponibilitaCell({
     userId: String(formData.get("user_id") || ""),
     sedeId: Number(formData.get("sede_id")),
     fascia: String(formData.get("fascia") || "mattina") as
@@ -200,7 +199,7 @@ export async function actionToggleDisponibilita(formData: FormData) {
 
 export async function actionSetRecupero(formData: FormData) {
   await requireRole("vicepreside", "dirigente");
-  setRecuperoPagamento(
+  await setRecuperoPagamento(
     String(formData.get("user_id") || ""),
     Number(formData.get("ore") || formData.get("ore_recupero") || 0)
   );
@@ -221,13 +220,13 @@ export async function actionSaveDisponibilita(formData: FormData) {
   } catch {
     throw new Error("Dati disponibilità non validi");
   }
-  setDisponibilitaOre(userId, cells);
+  await setDisponibilitaOre(userId, cells);
   revalidateAll();
 }
 
 export async function actionAddDocente(formData: FormData) {
   await requireRole("vicepreside", "dirigente");
-  addDocente(
+  await addDocente(
     String(formData.get("name") || ""),
     String(formData.get("email") || "") || null
   );
@@ -245,50 +244,49 @@ export async function actionUpdateDocente(formData: FormData) {
   const email = String(formData.get("email") || "").trim().toLowerCase();
   const active = String(formData.get("active") || "1") !== "0";
   if (!id || !name || !email) throw new Error("Dati docente incompleti");
-  getDb()
-    .prepare(
-      `UPDATE users SET name = ?, email = ?, active = ? WHERE id = ? AND role = 'docente'`
-    )
-    .run(name, email, active ? 1 : 0, id);
+  await dbRun(
+    `UPDATE users SET name = ?, email = ?, active = ? WHERE id = ? AND role = 'docente'`,
+    [name, email, active ? 1 : 0, id]
+  );
   revalidateAll();
 }
 
 export async function actionDeleteDocente(formData: FormData) {
   await requireRole("vicepreside", "dirigente");
-  deleteDocente(String(formData.get("id") || ""));
+  await deleteDocente(String(formData.get("id") || ""));
   revalidateAll();
 }
 
 export async function actionTeacherRespond(formData: FormData) {
   const user = await requireRole("docente");
   const decision = String(formData.get("decision"));
-  teacherRespond(
+  await teacherRespond(
     Number(formData.get("assignment_id")),
     user.id,
     decision === "accept",
     decision === "refuse" ? String(formData.get("refuse_motivo") || "") : null
   );
-  markNavSeen(user.id, "mie-ore");
+  await markNavSeen(user.id, "mie-ore");
   revalidateAll();
 }
 
 export async function actionTeacherPropose(formData: FormData) {
   const user = await requireRole("docente");
-  teacherPropose(Number(formData.get("slot_id")), user.id);
+  await teacherPropose(Number(formData.get("slot_id")), user.id);
   revalidateAll();
 }
 
 export async function actionAcceptProposta(formData: FormData) {
   const user = await requireRole("vicepreside", "dirigente");
-  acceptProposta(Number(formData.get("proposta_id")), user);
-  markNavSeen(user.id, "elenco");
+  await acceptProposta(Number(formData.get("proposta_id")), user);
+  await markNavSeen(user.id, "elenco");
   revalidateAll();
 }
 
 export async function actionRejectProposta(formData: FormData) {
   const user = await requireRole("vicepreside", "dirigente");
-  rejectProposta(Number(formData.get("proposta_id")), user);
-  markNavSeen(user.id, "elenco");
+  await rejectProposta(Number(formData.get("proposta_id")), user);
+  await markNavSeen(user.id, "elenco");
   revalidateAll();
 }
 
@@ -301,7 +299,7 @@ export async function actionMarkNavSeen(channel: NavChannel) {
     if (user.role !== "vicepreside" && user.role !== "dirigente") return;
   }
   if (channel === "mie-ore" && user.role !== "docente") return;
-  markNavSeen(user.id, channel);
+  await markNavSeen(user.id, channel);
   revalidateAll();
 }
 

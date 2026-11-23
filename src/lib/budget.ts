@@ -1,69 +1,71 @@
-import { getDb } from "./db";
+import { dbGet, dbRun } from "./db";
 import type { BudgetRow } from "./types";
 
-export function getBudget(): BudgetRow {
-  return getDb().prepare("SELECT * FROM budget WHERE id = 1").get() as BudgetRow;
+export async function getBudget(): Promise<BudgetRow> {
+  const row = await dbGet<BudgetRow>("SELECT * FROM budget WHERE id = 1");
+  if (!row) throw new Error("Budget non inizializzato");
+  return row;
 }
 
-export function updateBudget(totalEur: number, tariffEur: number) {
-  getDb()
-    .prepare(
-      `UPDATE budget SET total_eur = ?, tariff_eur = ?, updated_at = datetime('now') WHERE id = 1`
-    )
-    .run(totalEur, tariffEur);
+export async function updateBudget(totalEur: number, tariffEur: number) {
+  await dbRun(
+    `UPDATE budget SET total_eur = ?, tariff_eur = ?, updated_at = datetime('now') WHERE id = 1`,
+    [totalEur, tariffEur]
+  );
 }
 
 /** Solo assegnazioni a pagamento (non recupero). */
 const PAID = `a.status IN ('pending', 'confirmed') AND a.is_recupero = 0`;
 
-export function getImpegnoEur(): number {
-  const row = getDb()
-    .prepare(
-      `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
-       FROM assignments a JOIN slots s ON s.id = a.slot_id
-       WHERE ${PAID}`
-    )
-    .get() as { totale: number };
-  return row.totale;
+export async function getImpegnoEur(): Promise<number> {
+  const row = await dbGet<{ totale: number }>(
+    `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
+     FROM assignments a JOIN slots s ON s.id = a.slot_id
+     WHERE ${PAID}`
+  );
+  return Number(row?.totale ?? 0);
 }
 
-export function getDovutoEur(): number {
-  const row = getDb()
-    .prepare(
-      `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
-       FROM assignments a JOIN slots s ON s.id = a.slot_id
-       WHERE a.status = 'confirmed' AND a.is_recupero = 0`
-    )
-    .get() as { totale: number };
-  return row.totale;
+export async function getDovutoEur(): Promise<number> {
+  const row = await dbGet<{ totale: number }>(
+    `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
+     FROM assignments a JOIN slots s ON s.id = a.slot_id
+     WHERE a.status = 'confirmed' AND a.is_recupero = 0`
+  );
+  return Number(row?.totale ?? 0);
 }
 
-export function getPendingEur(): number {
-  const row = getDb()
-    .prepare(
-      `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
-       FROM assignments a JOIN slots s ON s.id = a.slot_id
-       WHERE a.status = 'pending' AND a.is_recupero = 0`
-    )
-    .get() as { totale: number };
-  return row.totale;
+export async function getPendingEur(): Promise<number> {
+  const row = await dbGet<{ totale: number }>(
+    `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
+     FROM assignments a JOIN slots s ON s.id = a.slot_id
+     WHERE a.status = 'pending' AND a.is_recupero = 0`
+  );
+  return Number(row?.totale ?? 0);
 }
 
-export function getBudgetSummary() {
-  const budget = getBudget();
-  const impegnato = getImpegnoEur();
+export async function getBudgetSummary() {
+  const [budget, impegnato, dovuto, pending] = await Promise.all([
+    getBudget(),
+    getImpegnoEur(),
+    getDovutoEur(),
+    getPendingEur(),
+  ]);
   return {
     totale: budget.total_eur,
     tariffa: budget.tariff_eur,
     impegnato,
-    dovuto: getDovutoEur(),
-    pending: getPendingEur(),
+    dovuto,
+    pending,
     residuo: budget.total_eur - impegnato,
   };
 }
 
-export function canAfford(importo: number, excludeAssignmentId?: number): boolean {
-  const budget = getBudget();
+export async function canAfford(
+  importo: number,
+  excludeAssignmentId?: number
+): Promise<boolean> {
+  const budget = await getBudget();
   let sql = `SELECT COALESCE(SUM(s.importo_eur), 0) AS totale
              FROM assignments a JOIN slots s ON s.id = a.slot_id
              WHERE ${PAID}`;
@@ -72,6 +74,6 @@ export function canAfford(importo: number, excludeAssignmentId?: number): boolea
     sql += ` AND a.id != ?`;
     params.push(excludeAssignmentId);
   }
-  const row = getDb().prepare(sql).get(...params) as { totale: number };
-  return row.totale + importo <= budget.total_eur + 1e-9;
+  const row = await dbGet<{ totale: number }>(sql, params);
+  return Number(row?.totale ?? 0) + importo <= budget.total_eur + 1e-9;
 }

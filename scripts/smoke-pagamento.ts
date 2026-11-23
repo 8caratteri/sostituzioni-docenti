@@ -15,11 +15,11 @@ async function main() {
   const { listCandidatiForSlot } = await import("../src/lib/candidati");
   const { listSedi } = await import("../src/lib/catalog");
 
-  getDb();
-  const moschetti = getOreRecupero("moschetti");
-  const delNero = getOreRecupero("del-nero");
-  const payM = resolvePagamento("moschetti");
-  const payD = resolvePagamento("del-nero");
+  await getDb();
+  const moschetti = await getOreRecupero("moschetti");
+  const delNero = await getOreRecupero("del-nero");
+  const payM = await resolvePagamento("moschetti");
+  const payD = await resolvePagamento("del-nero");
 
   console.log("Moschetti recuperi:", moschetti, "→", payM);
   console.log("Del Nero recuperi:", delNero, "→", payD);
@@ -31,7 +31,7 @@ async function main() {
     throw new Error("Del Nero deve essere a pagamento");
   }
 
-  const sedi = listSedi();
+  const sedi = await listSedi();
   const carrara = sedi.find((s) => s.name === "Carrara");
   if (!carrara) throw new Error("Manca plesso Carrara");
 
@@ -40,12 +40,14 @@ async function main() {
   d.setDate(d.getDate() + ((1 + 7 - d.getDay()) % 7 || 7));
   const date = d.toISOString().slice(0, 10);
 
-  const cand = listCandidatiForSlot({
-    sede_id: carrara.id,
-    fascia: "mattina",
-    date,
-    ora: 3,
-  }).filter((c) => c.available);
+  const cand = (
+    await listCandidatiForSlot({
+      sede_id: carrara.id,
+      fascia: "mattina",
+      date,
+      ora: 3,
+    })
+  ).filter((c) => c.available);
   const names = cand.map((c) => c.name).sort();
   console.log("Carrara Lun 3ª disponibili:", names.join(", "));
   for (const n of ["Moschetti", "Tranchinetti", "Del Nero"]) {

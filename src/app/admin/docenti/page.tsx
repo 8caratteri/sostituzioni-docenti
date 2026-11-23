@@ -16,10 +16,13 @@ export default async function DocentiPage() {
   if (!session?.user || !canManageTeachers(session.user.role)) {
     redirect("/admin");
   }
-  const docenti = listDocenti().map((d) => ({
-    ...d,
-    ore_recupero: getOreRecupero(d.id),
-  }));
+  const docentiList = await listDocenti();
+  const docenti = await Promise.all(
+    docentiList.map(async (d) => ({
+      ...d,
+      ore_recupero: await getOreRecupero(d.id),
+    }))
+  );
 
   return (
     <>
